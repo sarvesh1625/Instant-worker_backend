@@ -7,10 +7,11 @@ const { createNotification } = require('../controllers/notificationController');
 // ─────────────────────────────────────────────────────────────────────────────
 // Job → nearby-worker notification flow
 //
-//   Stage 1: workers within  6 km  — right away
-//   Stage 2: workers within 15 km  — 10 minutes after the job was posted
-//   Stage 3: workers within 25 km  — 15 minutes after the job was posted
-//   Nobody beyond 25 km is ever notified.
+//   The poster chooses how far the job should reach (5 to 100 km, default 25).
+//   Rings: 6, 15, 25, 50, 100 km — told at 0, 10, 15, 20, 25 minutes after the job was posted —
+//   cut off at the chosen distance (the last ring is the chosen distance itself).
+//   Default 25 km = the old behaviour: 6 km now, 15 km at 10 min, 25 km at 15 min.
+//   Nobody beyond the chosen distance is ever notified.
 //
 // Who is notified: role worker, active account, EXACT same skill as the job, NOT currently in the middle of another job, and
 // worker.availability === true (switched "Online"). A worker with no stored
@@ -34,11 +35,15 @@ const { createNotification } = require('../controllers/notificationController');
 // as long (10 min → 1 min, 15 → 1.5, 5 → 0.5).
 // ─────────────────────────────────────────────────────────────────────────────
 
-const STAGES = [
-  { radiusKm: 6,  afterMin: 0 },
-  { radiusKm: 15, afterMin: 10 },
-  { radiusKm: 25, afterMin: 15 },
-];
+const RING_KM   = [6, 15, 25, 50, 100];
+const AFTER_MIN = [0, 10, 15, 20, 25];
+
+// The stages for one job: every ring smaller than the chosen distance, then the chosen distance itself.
+const stagesForRadius = (radiusKm) => {
+  const R = Math.min(100, Math.max(5, Math.round(Number(radiusKm) || 25)));
+  return RING_KM.filter(r => r < R).concat([R]).map((r, i) => ({ radiusKm: r, afterMin: AFTER_MIN[i] }));
+};
+const STAGES = stagesForRadius(25);   // the default; kept for older callers
 
 const SCALE = Number(process.env.NOTIFY_TIME_SCALE) > 0 ? Number(process.env.NOTIFY_TIME_SCALE) : 1;
 const EARTH_RADIUS_KM = 6378.1;
@@ -50,9 +55,9 @@ const skillsFor = (jobSkill) => [jobSkill];
 const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // Pure helper — when is a stage due for an audience? (exported for testing)
-const stageDueAt = (createdAt, stageIndex, audience, delayMin) => {
+const stageDueAt = (createdAt, stageIndex, audience, delayMin, stages = STAGES) => {
   const extra = audience === 'standard' ? delayMin : 0;
-  return new Date(createdAt).getTime() + (STAGES[stageIndex].afterMin + extra) * SCALE * 60 * 1000;
+  return new Date(createdAt).getTime() + (stages[stageIndex].afterMin + extra) * SCALE * 60 * 1000;
 };
 
 const getAudienceConfig = async () => {
@@ -63,6 +68,7 @@ const getAudienceConfig = async () => {
 };
 
 const findEligibleWorkers = async (job, stageIndex) => {
+  const stages = stagesForRadius(job.radiusKm);
   const base = {
     role: 'worker',
     accountStatus: 'active',
@@ -77,7 +83,7 @@ const findEligibleWorkers = async (job, stageIndex) => {
     return User.find({
       ...base,
       'worker.location': {
-        $geoWithin: { $centerSphere: [[lng, lat], STAGES[stageIndex].radiusKm / EARTH_RADIUS_KM] },
+        $geoWithin: { $centerSphere: [[lng, lat], stages[stageIndex].radiusKm / EARTH_RADIUS_KM] },
       },
     }).select('_id');
   }
@@ -164,13 +170,14 @@ const processJobStages = async (jobId, config) => {
   const { enabled, delayMin, audiences } = config || await getAudienceConfig();
 
   for (const audience of audiences) {
-    for (let i = 0; i < STAGES.length; i++) {
+    for (let i = 0; i < RING_KM.length; i++) {
       const job = await Job.findById(jobId);
       if (!job || job.status !== 'open') return;           // filled / closed → stop everything
+      const stages = stagesForRadius(job.radiusKm);
 
       const done = job.notifyProgress?.[audience];
-      if (typeof done !== 'number' || done >= STAGES.length) break;   // missing = job from before this feature; leave it alone
-      if (Date.now() < stageDueAt(job.createdAt, done, audience, delayMin)) break;  // next stage not due yet
+      if (typeof done !== 'number' || done >= stages.length) break;   // missing = job from before this feature; leave it alone
+      if (Date.now() < stageDueAt(job.createdAt, done, audience, delayMin, stages)) break;  // next stage not due yet
 
       // Atomic claim: only one run can take a given stage.
       const claimed = await Job.findOneAndUpdate(
@@ -191,7 +198,11 @@ const runDueStages = async () => {
     const config = await getAudienceConfig();
     const pending = await Job.find({
       status: 'open',
-      $or: config.audiences.map(a => ({ [`notifyProgress.${a}`]: { $lt: STAGES.length } })),
+      // still has stages left: progress is a number and below this job's own number of stages (older jobs: 3)
+      $or: config.audiences.map(a => ({ $and: [
+        { [`notifyProgress.${a}`]: { $type: 'number' } },
+        { $expr: { $lt: [`$notifyProgress.${a}`, { $ifNull: ['$notifyStages', 3] }] } },
+      ] })),
     }).select('_id');
 
     for (const j of pending) await processJobStages(j._id, config);
@@ -212,4 +223,4 @@ const startNotificationScheduler = () => {
 // at server boot), so index.js doesn't need to change.
 startNotificationScheduler();
 
-module.exports = { processJobStages, runDueStages, startNotificationScheduler, stageDueAt, STAGES };
+module.exports = { processJobStages, runDueStages, startNotificationScheduler, stageDueAt, stagesForRadius, STAGES };

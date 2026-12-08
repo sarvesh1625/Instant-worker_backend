@@ -56,7 +56,10 @@ const JobSchema = new mongoose.Schema({
   workersNeeded: { type: Number, default: 1 },
   // First come, first served: workers who apply are accepted automatically until
   // workersNeeded are filled (used for crews, e.g. "I need 15 workers today").
-  autoAccept:    { type: Boolean, default: false },
+  // How far (km) the poster wants workers to be told about this job. 5 to 100. 25 = the old fixed behaviour.
+  radiusKm:     { type: Number, default: 25, min: 5, max: 100 },
+  // How many alert stages that distance needs (see services/jobNotifier.js). Older jobs: 3.
+  notifyStages: { type: Number, default: 3 },
 
   status: {
     type: String,

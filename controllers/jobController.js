@@ -1,14 +1,18 @@
+const mongoose = require('mongoose');
 const Job  = require('../models/Job');
 const User = require('../models/User');
 const Transaction = require('../models/Transaction');
 const PlatformSettings   = require('../models/PlatformSettings');
 const UserSubscription   = require('../models/UserSubscription');
 const { createNotification } = require('./notificationController');
-const { processJobStages } = require('../services/jobNotifier');
+const { processJobStages, stagesForRadius } = require('../services/jobNotifier');
 const { getPostingBlock, startPaymentOnComplete, recordWalletEntries } = require('./paymentController');
 const { startCodeRequired, checkStartCode, clearStartCode } = require('./startCodeController');
 
-const RADII_KM = [6, 15, 30];
+const RADII_KM = [6, 15, 30, 50, 100];
+
+// How far (km) a poster lets a job reach workers: 5 to 100. Not sent / not a number = 25 (the old fixed behaviour).
+const cleanRadius = (v) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.min(100, Math.max(5, n)) : 25; };
 
 const CITY_COORDS = {
   Hyderabad:      { lat: 17.3850, lng: 78.4867 },
@@ -90,7 +94,7 @@ const createJob = async (req, res) => {
       });
     }
 
-    const { title, skill, description, city, area, wage, workersNeeded, duration, startDate, startTime, jobType, urgentWithinHours, lat, lng, autoAccept } = req.body;
+    const { title, skill, description, city, area, wage, workersNeeded, duration, startDate, startTime, jobType, urgentWithinHours, lat, lng, radiusKm } = req.body;
 
     if ((jobType || 'regular') !== 'urgent' && startIsPast(startDate, startTime)) {
       return res.status(400).json({ success: false, message: 'That start time has already passed. Please choose a later time.' });
@@ -114,8 +118,9 @@ const createJob = async (req, res) => {
     const job = await Job.create({
       postedBy: req.user._id, title, skill, description, location,
       wage, workersNeeded, duration, startDate, startTime, jobType: jobType || 'regular',
-      autoAccept: !!autoAccept && Number(workersNeeded) > 1 && (jobType || 'regular') !== 'urgent',
       urgentWithinHours: urgentWithinHours || 2,
+      radiusKm: cleanRadius(radiusKm),
+      notifyStages: stagesForRadius(cleanRadius(radiusKm)).length,
     });
 
     try {
@@ -248,8 +253,10 @@ const getJobs = async (req, res) => {
             },
           },
           { $sort: { distanceMeters: 1 } },
-          { $project: { _id: 1, distanceMeters: 1 } },
+          { $project: { _id: 1, distanceMeters: 1, radiusKm: 1 } },
         ]);
+        // A job only reaches as far as its poster chose (older jobs without a distance: 30 km, as before).
+        matches = matches.filter(m => m.distanceMeters <= (m.radiusKm || 30) * 1000);
         if (matches.length > 0) { usedRadiusKm = radiusKm; break; }
       }
 
@@ -331,6 +338,25 @@ const getUrgentJobs = async (req, res) => {
   }
 };
 
+// Poster's view: how many jobs each applicant has finished on the platform (work marked completed).
+const withCompletedCounts = async (jobs) => {
+  try {
+    const ids = new Set();
+    jobs.forEach(j => (j.applicants || []).forEach(a => { const w = idOf(a.worker); if (w) ids.add(String(w)); }));
+    if (!ids.size) return jobs;
+    const oids = [...ids].map(id => new mongoose.Types.ObjectId(id));
+    const rows = await Job.aggregate([
+      { $match: { 'applicants.worker': { $in: oids }, 'applicants.workStatus': 'completed' } },
+      { $unwind: '$applicants' },
+      { $match: { 'applicants.worker': { $in: oids }, 'applicants.workStatus': 'completed' } },
+      { $group: { _id: '$applicants.worker', n: { $sum: 1 } } },
+    ]);
+    const m = new Map(rows.map(r => [String(r._id), r.n]));
+    jobs.forEach(j => (j.applicants || []).forEach(a => { a.completedCount = m.get(String(idOf(a.worker))) || 0; }));
+  } catch {}
+  return jobs;
+};
+
 const getJobById = async (req, res) => {
   try {
     const job = await Job.findById(req.params.id).populate('postedBy', 'name phone').populate('applicants.worker', 'name phone');
@@ -348,6 +374,7 @@ const getJobById = async (req, res) => {
         }
       } catch {}
     }
+    if (req.user && String(req.user._id) === idOf(out.postedBy)) await withCompletedCounts([out]);
     res.status(200).json({ success: true, job: out });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -357,7 +384,7 @@ const getJobById = async (req, res) => {
 const getMyJobs = async (req, res) => {
   try {
     const found = await Job.find({ postedBy: req.user._id }).populate('applicants.worker', 'name phone profilePhoto').sort({ createdAt: -1 });
-    const jobs = scrubMany(found, req.user._id);
+    const jobs = await withCompletedCounts(scrubMany(found, req.user._id));
     res.status(200).json({ success: true, jobs });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -454,55 +481,7 @@ const applyToJob = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Please confirm you have their permission to share these details.' });
     }
 
-    if (job.jobType === 'urgent' || job.autoAccept) {
-      // Atomic "claim a seat": the check (seats left, not already applied, job open) and the
-      // insert happen in ONE database operation, so 15 workers tapping Apply at the same
-      // moment can never fill more than workersNeeded seats.
-      const claimed = await Job.findOneAndUpdate(
-        {
-          _id: job._id,
-          status: 'open',
-          'applicants.worker': { $ne: req.user._id },
-          $expr: { $lte: [
-            { $add: [
-              { $sum: { $map: {
-                  input: { $filter: { input: '$applicants', cond: { $eq: ['$$this.status', 'accepted'] } } },
-                  as: 'a', in: { $ifNull: ['$$a.crewSize', 1] },
-              } } },
-              crewSize,
-            ] },
-            '$workersNeeded',
-          ] },
-        },
-        { $push: { applicants: {
-            worker: req.user._id, status: 'accepted', workStatus: 'not_started',
-            chatUnlocked: true, autoAccepted: true, appliedAt: new Date(), crewSize, members, membersConsent,
-        } } },
-        { new: true }
-      );
-      if (!claimed) {
-        return res.status(400).json({ success: false, message: 'Sorry, this job just got filled or is no longer open.' });
-      }
-
-      const filled = seatsTaken(claimed);
-      if (filled >= claimed.workersNeeded) {
-        await Job.updateOne({ _id: claimed._id, status: 'open' }, { $set: { status: 'closed' } });
-      }
-
-      const urgent = job.jobType === 'urgent';
-      await createNotification({
-        recipient: job.postedBy._id, type: urgent ? 'urgent_filled' : 'job_applied',
-        title: urgent ? 'Urgent job — worker confirmed! ⚡' : `Worker joined (${filled}/${claimed.workersNeeded}) ✅`,
-        body: urgent
-          ? `${req.user.name}${teamText} accepted your urgent job "${job.title}" and is on the way. Chat is open now.`
-          : `${req.user.name}${teamText} joined your job "${job.title}" — ${filled} of ${claimed.workersNeeded} workers confirmed.`,
-        link: urgent ? `/chat/${req.user._id}` : `/jobs/${job._id}`,
-        meta: { actorName: req.user.name, jobTitle: job.title },
-      });
-
-      return res.status(200).json({ success: true, message: "You're confirmed! Chat is now open.", autoAccepted: true });
-    }
-
+    // Every application waits for the poster to accept it (no automatic acceptance, urgent jobs included).
     job.applicants.push({ worker: req.user._id, crewSize, members, membersConsent });
     await job.save();
 
@@ -512,7 +491,7 @@ const applyToJob = async (req, res) => {
       meta: { actorName: req.user.name, jobTitle: job.title },
     });
 
-    res.status(200).json({ success: true, message: 'Applied successfully!', autoAccepted: false });
+    res.status(200).json({ success: true, message: 'Applied successfully!' });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
