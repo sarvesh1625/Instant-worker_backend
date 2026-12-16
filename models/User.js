@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const bcrypt   = require('bcryptjs');
+const crypto   = require('crypto');
 
 const userSchema = new mongoose.Schema({
   name:     { type: String, required: true, trim: true },
@@ -8,6 +9,31 @@ const userSchema = new mongoose.Schema({
   password: { type: String, required: true, minlength: 6, select: false },
 
   role: { type: String, enum: ['worker', 'user', 'admin'], required: true },
+
+  // Public Instant Worker ID, e.g. IW-W-482716 (W worker, P poster, C company, A admin). Made once, never changes.
+  // It is for finding a person (support, chat, reports). It is NOT a login or a password.
+  iwId: { type: String, unique: true, sparse: true, index: true },
+
+  // A company is a poster (role 'user') with extra business details. Everything a poster can do, a company can do.
+  accountType: { type: String, enum: ['individual', 'company'], default: 'individual' },
+  company: {
+    name:     { type: String, default: '', trim: true, maxlength: 120 },
+    type:     { type: String, enum: ['contractor', 'builder', 'factory', 'shop', 'farm', 'agency', 'other', ''], default: '' },
+    address:  { type: String, default: '', trim: true, maxlength: 250 },
+    hiresFor: [String],
+    gstin:    { type: String, default: '' },
+    pan:      { type: String, default: '' },
+    udyam:    { type: String, default: '' },
+    // Our team checks a company within 5 days of it sending an ID number (dueBy).
+    verification: {
+      status: { type: String, enum: ['not_submitted', 'pending', 'approved', 'rejected'], default: 'not_submitted' },
+      submittedAt:     { type: Date },
+      dueBy:           { type: Date },
+      reviewedAt:      { type: Date },
+      reviewedBy:      { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      rejectionReason: { type: String, default: '' },
+    },
+  },
 
   profilePhoto:      { type: String, default: '' },
   age:               { type: Number, min: 18, max: 70 },
@@ -83,6 +109,25 @@ const userSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 userSchema.index({ 'worker.location': '2dsphere' });
+
+// ── Instant Worker ID ────────────────────────────────────────────────────────
+// Random (not a running number, so it does not show how many users we have). Checked for clashes.
+userSchema.statics.makeIwId = async function (role, accountType) {
+  const letter = role === 'worker' ? 'W' : role === 'admin' ? 'A' : accountType === 'company' ? 'C' : 'P';
+  for (let i = 0; i < 12; i++) {
+    const id = `IW-${letter}-${crypto.randomInt(100000, 1000000)}`;
+    if (!(await this.exists({ iwId: id }))) return id;
+  }
+  throw new Error('Could not make a unique ID');
+};
+
+// New users get one on creation; old users get one the next time they are saved (e.g. at login),
+// and scripts/backfillIwId.js gives it to everyone at once.
+userSchema.pre('validate', async function (next) {
+  if (this.iwId) return next();
+  try { this.iwId = await this.constructor.makeIwId(this.role, this.accountType); next(); }
+  catch (e) { next(e); }
+});
 
 // Extra safety net: if a location object somehow ends up with a type but no
 // valid coordinates (e.g. from old corrupted data, or a future bug), strip

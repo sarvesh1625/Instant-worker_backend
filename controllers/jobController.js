@@ -138,6 +138,55 @@ const createJob = async (req, res) => {
   }
 };
 
+// A poster can fix a new post for the first 2 minutes, and only until someone has applied
+// (workers who applied must not see the pay or the place change under them).
+const EDIT_WINDOW_MS = 2 * 60 * 1000;
+
+const updateJob = async (req, res) => {
+  try {
+    const job = await Job.findById(req.params.id);
+    if (!job) return res.status(404).json({ success: false, message: 'Job not found' });
+    if (job.postedBy.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ success: false, message: 'Not authorized' });
+    }
+    if (Date.now() - new Date(job.createdAt).getTime() > EDIT_WINDOW_MS) {
+      return res.status(400).json({ success: false, code: 'EDIT_EXPIRED', message: 'A post can be edited only in the first 2 minutes.' });
+    }
+    if (job.status !== 'open') {
+      return res.status(400).json({ success: false, message: 'This job is no longer open.' });
+    }
+    if ((job.applicants || []).length > 0) {
+      return res.status(400).json({ success: false, code: 'EDIT_HAS_APPLICANTS', message: 'Someone has already applied, so this post can no longer be edited.' });
+    }
+
+    const b = req.body || {};
+    const next = {
+      title: b.title !== undefined ? cleanText(b.title, 120) : job.title,
+      skill: b.skill !== undefined ? cleanText(b.skill, 40) : job.skill,
+      description: b.description !== undefined ? cleanText(b.description, 1000) : job.description,
+      duration: b.duration !== undefined ? cleanText(b.duration, 30) : job.duration,
+      startDate: b.startDate !== undefined ? cleanText(b.startDate, 30) : job.startDate,
+      startTime: b.startTime !== undefined ? cleanText(b.startTime, 20) : job.startTime,
+      wage: b.wage !== undefined ? Number(b.wage) : job.wage,
+      workersNeeded: b.workersNeeded !== undefined ? Math.round(Number(b.workersNeeded)) : job.workersNeeded,
+    };
+    if (!next.title || !next.skill) return res.status(400).json({ success: false, message: 'Title and skill are required' });
+    if (!Number.isFinite(next.wage) || next.wage <= 0) return res.status(400).json({ success: false, message: 'Enter a valid wage' });
+    if (!Number.isFinite(next.workersNeeded) || next.workersNeeded < 1 || next.workersNeeded > 500) {
+      return res.status(400).json({ success: false, message: 'Enter a valid number of workers' });
+    }
+    if (job.jobType !== 'urgent' && (b.startDate !== undefined || b.startTime !== undefined) && startIsPast(next.startDate, next.startTime)) {
+      return res.status(400).json({ success: false, message: 'That start time has already passed. Please choose a later time.' });
+    }
+
+    Object.assign(job, next);   // location, job type and distance are not editable
+    await job.save();
+    res.status(200).json({ success: true, job });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // A logged-in WORKER only sees jobs for their own skill(s) (main skill + extra skills), same rule the
@@ -715,6 +764,7 @@ const checkChatAccess = async (req, res) => {
 
 module.exports = {
   createJob,
+  updateJob,
   getJobs,
   getUrgentJobs,
   getJobById,

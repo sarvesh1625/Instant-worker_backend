@@ -1,7 +1,7 @@
 const express = require('express');
 const router  = express.Router();
 const {
-  createJob, getJobs, getUrgentJobs, getJobById, getMyJobs, getMyWork,
+  createJob, updateJob, getJobs, getUrgentJobs, getJobById, getMyJobs, getMyWork,
   getMyAppliedJobs, getJobHistory,
   applyToJob, updateApplicantStatus, startWork, completeWork,
   closeJob, checkChatAccess,
@@ -26,6 +26,7 @@ router.get('/my/applied',                                   protect, authorize('
 router.get('/chat-access/:otherUserId',                     protect, checkChatAccess);
 router.get('/history',                                       protect, getJobHistory);
 router.get('/:id',                                           optionalAuth, getJobById);
+router.patch('/:id',                                        protect, authorize('user'), updateJob);   // edit a new post (first 2 minutes)
 router.post('/:id/apply',                                   protect, authorize('worker'), applyToJob);
 router.patch('/:id/applicants/:workerId',                   protect, updateApplicantStatus);
 router.patch('/:id/applicants/:workerId/start-work',        protect, startWork);

@@ -3,6 +3,7 @@ const router  = express.Router();
 const {
   register, login, getMe, sendOTP, verifyOTP, sendRegisterOtp,
   verifyWidgetTokenAndRegister, forgotPasswordSendOtp, resetPassword, resetPasswordWithWidget,
+  saveCompany,
 } = require('../controllers/authController');
 const { protect } = require('../middleware/auth');
 
@@ -21,5 +22,6 @@ router.post('/reset-password-msg91',     resetPasswordWithWidget); // widget flo
 router.get('/me',          protect, getMe);
 router.post('/send-otp',   protect, sendOTP);
 router.post('/verify-otp', protect, verifyOTP);
+router.put('/company',     protect, saveCompany);   // a poster adds or edits their company details
 
 module.exports = router;

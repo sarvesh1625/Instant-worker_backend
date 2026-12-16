@@ -35,6 +35,37 @@ const workerFields = (role, body) => {
   return skills.length ? { worker: { skill: skills[0], skills } } : {};
 };
 
+// ── Company details (a poster can be a company) ─────────────────────────────
+const COMPANY_TYPES = ['contractor', 'builder', 'factory', 'shop', 'farm', 'agency', 'other'];
+const clean = (v, max) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, max) : '');
+const upper = (v, max) => clean(v, max).replace(/\s/g, '').toUpperCase();
+
+// Returns { ok:true, value } or { ok:false, message }. ID numbers are optional here; they are what gets the company checked.
+const buildCompany = (c) => {
+  c = c && typeof c === 'object' ? c : {};
+  const name = clean(c.name, 120);
+  if (!name) return { ok: false, message: 'Enter the company name' };
+  const type = COMPANY_TYPES.includes(c.type) ? c.type : 'other';
+  const gstin = upper(c.gstin, 15), pan = upper(c.pan, 10), udyam = upper(c.udyam, 19);
+  if (gstin && !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$/.test(gstin)) return { ok: false, message: 'GST number looks wrong. It has 15 letters and numbers.' };
+  if (pan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan)) return { ok: false, message: 'PAN looks wrong. Example: ABCDE1234F' };
+  if (udyam && !/^UDYAM-[A-Z]{2}-[0-9]{2}-[0-9]{7}$/.test(udyam)) return { ok: false, message: 'Udyam number looks wrong. Example: UDYAM-TS-01-1234567' };
+  return { ok: true, value: { name, type, address: clean(c.address, 250), hiresFor: cleanSkills(c.hiresFor), gstin, pan, udyam } };
+};
+const FIVE_DAYS = 5 * 24 * 60 * 60 * 1000;
+const hasCompanyId = (c) => !!(c.gstin || c.pan || c.udyam);
+
+// For sign-up: only a poster (role 'user') can be a company. Returns null for everyone else.
+const companyExtra = (role, body) => {
+  if (role !== 'user' || body.accountType !== 'company') return null;
+  const b = buildCompany(body.company);
+  if (!b.ok) return b;
+  const company = { ...b.value, verification: hasCompanyId(b.value)
+    ? { status: 'pending', submittedAt: new Date(), dueBy: new Date(Date.now() + FIVE_DAYS) }
+    : { status: 'not_submitted' } };
+  return { ok: true, fields: { accountType: 'company', company } };
+};
+
 const sendFailure = (res, err) =>
   res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'Could not send OTP' });
 
@@ -78,13 +109,16 @@ const register = async (req, res) => {
     const v = await verifyOtp(phone, 'reg', otp);
     if (!v.ok) return res.status(400).json({ success: false, message: v.message });
 
-    const user = await User.create({ name, phone, email, password, role, isVerified: true, ...workerFields(role, req.body) });
+    const co = companyExtra(role, req.body);
+    if (co && !co.ok) return res.status(400).json({ success: false, message: co.message });
+
+    const user = await User.create({ name, phone, email, password, role, isVerified: true, ...workerFields(role, req.body), ...(co ? co.fields : {}) });
     const token = generateToken(user._id);
 
     res.status(201).json({
       success: true,
       token,
-      user: { _id: user._id, name: user.name, phone: user.phone, role: user.role, isVerified: user.isVerified },
+      user: { _id: user._id, name: user.name, phone: user.phone, role: user.role, isVerified: user.isVerified, iwId: user.iwId, accountType: user.accountType },
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -165,11 +199,14 @@ const verifyWidgetTokenAndRegister = async (req, res) => {
     }
     if (!ALLOWED_ROLES.includes(role)) return res.status(400).json({ success: false, message: 'Choose whether you want work or want to hire' });
 
-    const user = await User.create({ name, phone, email, password, role, isVerified: true, ...workerFields(role, req.body) });
+    const co = companyExtra(role, req.body);
+    if (co && !co.ok) return res.status(400).json({ success: false, message: co.message });
+
+    const user = await User.create({ name, phone, email, password, role, isVerified: true, ...workerFields(role, req.body), ...(co ? co.fields : {}) });
     const token = generateToken(user._id);
     res.status(201).json({
       success: true, token,
-      user: { _id: user._id, name: user.name, phone: user.phone, role: user.role, isVerified: user.isVerified },
+      user: { _id: user._id, name: user.name, phone: user.phone, role: user.role, isVerified: user.isVerified, iwId: user.iwId, accountType: user.accountType },
     });
   } catch (error) {
     widgetFailure(res, error);
@@ -255,6 +292,8 @@ const login = async (req, res) => {
         phone: user.phone,
         role: user.role,
         isVerified: user.isVerified,
+        iwId: user.iwId,
+        accountType: user.accountType,
         profilePhoto: user.profilePhoto || '',
         city: user.city,
         area: user.area,
@@ -346,7 +385,32 @@ const resetPassword = async (req, res) => {
   }
 };
 
+// An existing poster adds (or changes) their company details. A new ID number sends it for checking (our team: within 5 days).
+const saveCompany = async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id);
+    if (!user || user.role !== 'user') return res.status(403).json({ success: false, message: 'Only job posters can add a company' });
+    const b = buildCompany(req.body);
+    if (!b.ok) return res.status(400).json({ success: false, message: b.message });
+
+    const prev = user.company?.toObject ? user.company.toObject() : {};
+    const changed = ['gstin', 'pan', 'udyam'].some(k => (b.value[k] || '') !== (prev[k] || ''));
+    const verification = { ...(prev.verification || { status: 'not_submitted' }) };
+    if (changed) {
+      if (hasCompanyId(b.value)) { Object.assign(verification, { status: 'pending', submittedAt: new Date(), dueBy: new Date(Date.now() + FIVE_DAYS), rejectionReason: '' }); }
+      else verification.status = 'not_submitted';
+    }
+    user.accountType = 'company';
+    user.company = { ...b.value, verification };
+    await user.save();
+    res.status(200).json({ success: true, company: user.company, iwId: user.iwId });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 module.exports = {
+  saveCompany,
   register, login, getMe, sendOTP, verifyOTP, sendRegisterOtp,
   verifyWidgetTokenAndRegister,
   forgotPasswordSendOtp, resetPassword, resetPasswordWithWidget,

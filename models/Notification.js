@@ -10,6 +10,9 @@ const notificationSchema = new mongoose.Schema({
       'work_started', 'work_completed',
       'urgent_job', 'urgent_filled',
       'payment_confirmed', 'posting_allowed',
+      // Added: sent by travelController (on the way / reached / cancelled) and the company check.
+      'worker_on_the_way', 'worker_reached', 'job_cancelled',
+      'company_approved', 'company_rejected',
     ],
     required: true,
   },
