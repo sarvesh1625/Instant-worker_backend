@@ -19,7 +19,7 @@ const { protect } = require('../middleware/auth');
 const { adminOnly } = require('../middleware/adminAuth');
 const { getSettings, toggleSubscriptions } = require('../controllers/platformSettingsController');
 const { adminGet: getWageGuide, adminSave: saveWageGuide } = require('../controllers/wageGuideController');
-const { listCompanies, approveCompany, rejectCompany } = require('../controllers/adminCompanyController');
+const { listCompanies, approveCompany, rejectCompany, platformStats } = require('../controllers/adminCompanyController');
 // const {
 //   getAllPlansAdmin, createPlan, updatePlan, deactivatePlan, getAllSubscriptions, grantSubscription,
 // } = require('../controllers/adminSubscriptionController');
@@ -52,6 +52,7 @@ router.patch('/verifications/:userId/approve',       approveVerification);
 router.patch('/verifications/:userId/reject',        rejectVerification);
 
 // NEW — company verification (checked by our team within 5 days)
+router.get('/platform-stats',                   platformStats);
 router.get('/companies',                       listCompanies);
 router.patch('/companies/:userId/approve',     approveCompany);
 router.patch('/companies/:userId/reject',      rejectCompany);
