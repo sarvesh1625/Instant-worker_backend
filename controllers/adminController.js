@@ -64,7 +64,11 @@ const getAllUsers = async (req, res) => {
     if (role)   query.role = role;
     if (status) query.accountStatus = status;
     if (city)   query.city = { $regex: `^${city}$`, $options: 'i' };
-    if (search) query.$or = [{ name: { $regex: search, $options: 'i' } }, { phone: { $regex: search, $options: 'i' } }];
+    if (search) {
+      // Escaped, so typing "+91" or "(" cannot break the search. Matches name, phone or IW ID (e.g. IW000123).
+      const rx = { $regex: String(search).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+      query.$or = [{ name: rx }, { phone: rx }, { iwId: rx }];
+    }
     const skip = (Number(page) - 1) * Number(limit);
     const total = await User.countDocuments(query);
     const users = await User.find(query).select('-password -otp').sort({ createdAt: -1 }).skip(skip).limit(Number(limit));
