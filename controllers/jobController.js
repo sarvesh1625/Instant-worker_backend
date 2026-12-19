@@ -352,7 +352,7 @@ const getJobs = async (req, res) => {
 
 const getMyAppliedJobs = async (req, res) => {
   try {
-    const jobs = await Job.find({ 'applicants.worker': req.user._id, 'applicants.status': 'accepted' })
+    const jobs = await Job.find({ applicants: { $elemMatch: { worker: req.user._id, status: 'accepted' } } })
       .populate('postedBy', 'name phone').populate('applicants.worker', 'name phone').sort({ createdAt: -1 });
     res.status(200).json({ success: true, jobs: scrubMany(jobs, req.user._id) });
   } catch (error) {
@@ -442,10 +442,11 @@ const getMyJobs = async (req, res) => {
 
 const getMyWork = async (req, res) => {
   try {
-    const jobs = await Job.find({ 'applicants.worker': req.user._id, 'applicants.status': 'accepted' })
+    // $elemMatch: it must be MY entry that is accepted (not just "I applied" and "someone is accepted").
+    const jobs = await Job.find({ applicants: { $elemMatch: { worker: req.user._id, status: 'accepted' } } })
       .populate('postedBy', 'name phone').sort({ updatedAt: -1 });
     const result = jobs.map(job => {
-      const myApp = job.applicants.find(a => a.worker.toString() === req.user._id.toString());
+      const myApp = job.applicants.find(a => a.worker && a.worker.toString() === req.user._id.toString() && a.status === 'accepted');
       return {
         _id: job._id, title: job.title, skill: job.skill, location: job.location, wage: job.wage,
         duration: job.duration, startDate: job.startDate, startTime: job.startTime, status: job.status,
@@ -469,10 +470,10 @@ const getJobHistory = async (req, res) => {
   try {
     let history = [];
     if (req.user.role === 'worker') {
-      const jobs = await Job.find({ 'applicants.worker': req.user._id, 'applicants.status': 'accepted', 'applicants.workStatus': 'completed' })
+      const jobs = await Job.find({ applicants: { $elemMatch: { worker: req.user._id, status: 'accepted', workStatus: 'completed' } } })
         .populate('postedBy', 'name phone').sort({ updatedAt: -1 });
       history = jobs.map(job => {
-        const myApp = job.applicants.find(a => a.worker.toString() === req.user._id.toString() && a.workStatus === 'completed');
+        const myApp = job.applicants.find(a => a.worker && a.worker.toString() === req.user._id.toString() && a.status === 'accepted' && a.workStatus === 'completed');
         return {
           jobId: job._id, title: job.title, skill: job.skill, location: job.location, wage: job.wage,
           completedAt: myApp?.workCompletedAt || job.updatedAt, otherParty: contactOpen(myApp) ? job.postedBy : job.postedBy && { _id: job.postedBy._id, name: job.postedBy.name }, direction: 'earned',
